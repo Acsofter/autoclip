@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -74,6 +74,12 @@ class ExternalRenderPlan(BaseModel):
     template: Optional[str] = Field(default=None, max_length=80)
     subtitles: bool = True
     brand_outro: bool = False
+    # Optional caption preset (see publish_export.SUBTITLE_STYLES); "mobile_safe" keeps captions
+    # clear of the bottom platform UI on 9:16 output.
+    subtitle_style: Literal["clean", "bold", "box", "accent", "mobile_safe"] = "clean"
+    # Follow the speaker with the local face detector (same as the desktop editor) instead of a
+    # fixed centre crop. Falls back to the centre crop when the detector is unavailable.
+    auto_frame: bool = False
 
 
 _SRT_TIME_RE = re.compile(
@@ -144,7 +150,12 @@ def _validate_source(source: str, srt_path: Optional[str]) -> tuple[Optional[str
     return url, video, subtitle
 
 
-def _run_local_transcription(video_path: Path, output_srt: Path) -> Optional[str]:
+def _run_local_transcription(
+    video_path: Path,
+    output_srt: Path,
+    language: str = "auto",
+    whisper_model: Optional[str] = None,
+) -> Optional[str]:
     """Run local ASR (SenseVoice or Whisper) with zero cloud/LLM calls. Returns engine name or None."""
     try:
         from backend.services import sensevoice_runtime
@@ -161,7 +172,9 @@ def _run_local_transcription(video_path: Path, output_srt: Path) -> Optional[str
     try:
         from backend.utils.speech_recognizer import generate_subtitle_for_video
 
-        generated = generate_subtitle_for_video(video_path, output_path=output_srt, method="auto")
+        generated = generate_subtitle_for_video(
+            video_path, output_path=output_srt, method="auto", language=language, model=whisper_model,
+        )
         if generated and Path(generated).is_file() and Path(generated).stat().st_size > 0:
             if Path(generated).resolve() != output_srt.resolve():
                 shutil.copy2(generated, output_srt)
@@ -171,12 +184,23 @@ def _run_local_transcription(video_path: Path, output_srt: Path) -> Optional[str
     return None
 
 
-def _download_source_url(url: str, raw_dir: Path, *, browser: Optional[str] = None) -> tuple[Path, Optional[Path]]:
-    """Download an HTTPS YouTube/Bilibili video into raw_dir without calling any LLM."""
+def _download_source_url(
+    url: str,
+    raw_dir: Path,
+    *,
+    browser: Optional[str] = None,
+    section: Optional[tuple[float, float]] = None,
+) -> tuple[Path, Optional[Path]]:
+    """Download an HTTPS YouTube/Bilibili video into raw_dir without calling any LLM.
+
+    ``section`` = (start_sec, end_sec) downloads only that window of a long VOD (stream copy,
+    no re-encode). Platform subtitles are skipped for a section: their timestamps would not
+    match the trimmed file.
+    """
     from backend.services.studio import jobs
 
     downloader = getattr(jobs, "_download_url", None)
-    if callable(downloader):
+    if callable(downloader) and section is None:
         video_path = downloader(url, raw_dir, browser=browser)
         srt_candidate = raw_dir / "input.srt"
         return Path(video_path), (srt_candidate if srt_candidate.is_file() else None)
@@ -195,6 +219,14 @@ def _download_source_url(url: str, raw_dir: Path, *, browser: Optional[str] = No
     }
     if browser:
         ydl_opts["cookiesfrombrowser"] = (browser,)
+    if section is not None:
+        from yt_dlp.utils import download_range_func
+
+        start, end = float(section[0]), float(section[1])
+        if start < 0 or end <= start:
+            raise ValueError("下载区间无效：需要 0 <= start < end")
+        ydl_opts["download_ranges"] = download_range_func(None, [(start, end)])
+        ydl_opts["writesubtitles"] = False
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
         filename = Path(ydl.prepare_filename(info))
@@ -244,6 +276,9 @@ def prepare_media(
     transcribe: bool = True,
     extract_keyframes: bool = False,
     max_preview_cues: int = 120,
+    language: str = "auto",
+    whisper_model: Optional[str] = None,
+    section: Optional[tuple[float, float]] = None,
 ) -> dict[str, Any]:
     """Step 1 (Zero LLM calls): Ingest video, probe metadata, extract/generate local SRT."""
     from backend.core.database import SessionLocal, create_tables
@@ -256,6 +291,8 @@ def prepare_media(
     url, local_video, subtitle = _validate_source(source, srt_path)
     if browser not in (None, "chrome", "edge", "firefox", "safari"):
         raise ValueError("不支持的浏览器类型")
+    if section is not None and not url:
+        raise ValueError("section 仅适用于链接下载；本地文件请先自行裁剪")
 
     create_tables()
     with SessionLocal() as db:
@@ -272,7 +309,7 @@ def prepare_media(
         raw_dir.mkdir(parents=True, exist_ok=True)
 
         if url:
-            video_file, downloaded_srt = _download_source_url(url, raw_dir, browser=browser)
+            video_file, downloaded_srt = _download_source_url(url, raw_dir, browser=browser, section=section)
             if subtitle:
                 shutil.copy2(subtitle, raw_dir / "input.srt")
             elif downloaded_srt and downloaded_srt.is_file() and not (raw_dir / "input.srt").is_file():
@@ -301,7 +338,7 @@ def prepare_media(
     srt_file = raw_dir / "input.srt"
     transcription_engine: Optional[str] = "provided" if srt_file.is_file() else None
     if not srt_file.is_file() and transcribe:
-        transcription_engine = _run_local_transcription(video_file, srt_file)
+        transcription_engine = _run_local_transcription(video_file, srt_file, language, whisper_model)
 
     cues = parse_srt_cues(srt_file) if srt_file.is_file() else []
     keyframes = (
@@ -323,6 +360,7 @@ def prepare_media(
         "transcript_preview": cues[:max_preview_cues],
         "transcript_truncated": len(cues) > max_preview_cues,
         "keyframes": keyframes,
+        "section": list(section) if section is not None else None,
         "llm_calls": 0,
     }
 
@@ -412,6 +450,7 @@ def render_from_plan(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     outputs: list[dict[str, Any]] = []
+    framing_notes: list[str] = []
     for idx, clip in enumerate(plan.clips, 1):
         clip_id = clip.id or f"clip_{idx}"
         scenes = [
@@ -426,6 +465,11 @@ def render_from_plan(
                     raise ValueError(f"切片 {clip_id} 终点 {sc.end}s 超出视频时长 {duration:.1f}s")
 
         mid_sec = scenes[0].start + (scenes[0].end - scenes[0].start) * 0.35
+        framing_mode = "center"
+        if plan.auto_frame:
+            scenes, framing_mode = _speaker_tracked_scenes(video_path, clip_id, scenes, info)
+            if framing_mode != "speaker":
+                framing_notes.append(f"{clip_id}:{framing_mode}")
         for platform_id in normalized_platforms:
             strategy = platform_strategy(platform_id)
             aspect = "portrait" if strategy.aspect == "portrait" else ("landscape" if strategy.aspect == "landscape" else "original")
@@ -440,6 +484,7 @@ def render_from_plan(
                 layout="crop" if aspect == "portrait" else "fit",
                 subtitles=plan.subtitles,
                 html_template=html_template,
+                subtitle_style=plan.subtitle_style,
             )
             render_result = studio_render.render_draft(
                 project_id,
@@ -495,6 +540,7 @@ def render_from_plan(
                     "kit_path": str(kit_path) if kit_path else None,
                     "post": post,
                     "render": render_result,
+                    "framing": framing_mode,
                 }
             )
 
@@ -503,5 +549,42 @@ def render_from_plan(
         "project_id": project_id,
         "outputs": outputs,
         "clip_count": len(outputs),
+        "framing_notes": framing_notes,
         "llm_calls": 0,
     }
+
+
+def _speaker_tracked_scenes(video_path: Path, clip_id: str, scenes: list, info: dict[str, Any]):
+    """Apply the desktop editor's local face tracking to external-plan scenes.
+
+    Returns (scenes, mode). mode is "speaker" when a crop track was applied, "full_frame" when
+    nobody is visible, and "unavailable" when the on-demand detector is not installed.
+    Zero LLM calls: detection is local OpenCV/YuNet.
+    """
+    from backend.services.studio import framing
+    from backend.services.studio.models import Draft
+
+    if not framing.is_installed():
+        return scenes, "unavailable"
+    width, height = int(info.get("width") or 0), int(info.get("height") or 0)
+    if not width or not height:
+        return scenes, "full_frame"
+    draft = Draft(id=f"frame_{clip_id}", title=clip_id, scenes=scenes, aspect="portrait", layout="crop")
+    try:
+        result = framing.auto_frame(video_path, draft, width, height)
+    except Exception as exc:  # noqa: BLE001 - framing is an enhancement; the centre crop still renders
+        logger.warning("Zero-key auto framing skipped: %s", type(exc).__name__)
+        return scenes, "unavailable"
+    tracks = {row["id"]: row for row in result.get("scenes", [])}
+    if not any(row.get("faces") for row in tracks.values()):
+        return scenes, "full_frame"
+    return [
+        # model_validate, not model_copy: crop_track rows must become CropPoint models.
+        type(scene).model_validate({
+            **scene.model_dump(),
+            "crop_x": tracks[scene.id]["crop_x"],
+            "crop_track": tracks[scene.id]["crop_track"],
+            "framing_source": "auto",
+        }) if scene.id in tracks else scene
+        for scene in scenes
+    ], "speaker"

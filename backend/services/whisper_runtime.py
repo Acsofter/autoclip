@@ -123,6 +123,35 @@ def ensure_on_path() -> None:
         ffmpeg_dir = str(Path(ffmpeg_path).parent)
         if ffmpeg_dir not in os.environ.get("PATH", "").split(os.pathsep):
             os.environ["PATH"] = ffmpeg_dir + os.pathsep + os.environ.get("PATH", "")
+    ensure_cuda_dlls_on_path()
+
+
+# Wheels nvidia-cublas-cu12 / nvidia-cudnn-cu12 ship their DLLs in <site>/nvidia/<sub>/bin.
+_CUDA_WHEEL_DIRS = ("cublas", "cudnn")
+
+
+def ensure_cuda_dlls_on_path(platform: str = sys.platform) -> list[str]:
+    """Windows: put the CUDA wheel DLL folders on PATH so Whisper can run on the GPU.
+
+    ctranslate2 loads cublas64_12.dll with a plain LoadLibrary at the first encode, so the model
+    loads on "cuda"/"auto" and then transcribe raises "Library cublas64_12.dll is not found or
+    cannot be loaded" and drops to CPU. os.add_dll_directory does not reach that call; PATH does.
+    Returns the folders added (none when the wheels are not installed: CPU path unchanged).
+    """
+    if platform != "win32":
+        return []
+    current = os.environ.get("PATH", "").split(os.pathsep)
+    added: list[str] = []
+    for entry in list(sys.path):
+        if not entry:
+            continue
+        for sub in _CUDA_WHEEL_DIRS:
+            folder = str(Path(entry) / "nvidia" / sub / "bin")
+            if folder not in current and folder not in added and os.path.isdir(folder):
+                added.append(folder)
+    if added:
+        os.environ["PATH"] = os.pathsep.join(added + current)
+    return added
 
 
 def is_installed() -> bool:

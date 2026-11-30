@@ -95,6 +95,18 @@ def test_cuda_opt_in_does_not_force_int8(monkeypatch):
     assert resolve_local_whisper_backend("CUDA") == ("cuda", "float16")
 
 
+def test_gpu_compute_type_can_be_chosen(monkeypatch):
+    # large-v3 in float16 does not fit a 4 GB card next to the desktop (>3x slower than
+    # int8_float16, measured on a T400): the GPU compute type must be selectable.
+    monkeypatch.setenv("AUTOCLIP_WHISPER_COMPUTE_TYPE", " INT8_FLOAT16 ")
+    assert resolve_local_whisper_backend("cuda") == ("cuda", "int8_float16")
+    assert resolve_local_whisper_backend("auto") == ("auto", "int8_float16")
+    # CPU keeps int8: a GPU type there would fail to load or crawl.
+    assert resolve_local_whisper_backend("cpu") == ("cpu", "int8")
+    monkeypatch.setenv("AUTOCLIP_WHISPER_COMPUTE_TYPE", "")
+    assert resolve_local_whisper_backend("cuda") == ("cuda", "float16")
+
+
 def test_vad_failure_is_classified_without_treating_encode_as_vad():
     assert vad_backend_failed(Fail("session.run"))
     encode = RuntimeError("cuBLAS failed with status CUBLAS_STATUS_NOT_SUPPORTED")

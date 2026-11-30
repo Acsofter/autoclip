@@ -223,6 +223,9 @@ SUBTITLE_STYLES: Dict[str, str] = {
     "box": "Fontsize=17,Bold=0,PrimaryColour=&H00FFFFFF,BackColour=&H88000000,OutlineColour=&H88000000,BorderStyle=3,Outline=6,Shadow=0,MarginV=52,Alignment=2",
     # Bold yellow with a dark outline, the classic short-video caption.
     "accent": "Fontsize=20,Bold=1,PrimaryColour=&H0000E5FF,OutlineColour=&H00000000,BorderStyle=1,Outline=3,Shadow=0,MarginV=56,Alignment=2",
+    # Large bold white for phones, lifted clear of the bottom platform UI: after the portrait
+    # scale the baseline sits ~300 px above the bottom of a 1080x1920 frame.
+    "mobile_safe": "Fontsize=24,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=3.5,Shadow=1,MarginV=96,Alignment=2",
 }
 
 

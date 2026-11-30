@@ -154,3 +154,140 @@ def test_mcp_env_api_key_ignores_unexpanded_placeholders(monkeypatch):
     assert mcp_server._env_api_key() is None
     monkeypatch.setenv("AUTOCLIP_API_KEY", "sk-real-key")
     assert mcp_server._env_api_key() == "sk-real-key"
+
+
+def _stub_render(monkeypatch, captured):
+    from backend.services.studio import render as studio_render, store
+
+    def _fake_render_draft(pid, vid, draft, job_id, progress, **kwargs):
+        captured.append(draft)
+        out = store.directory(pid) / "output" / "studio" / f"{job_id}.mp4"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"rendered-mp4")
+        return {"job_id": job_id}
+
+    monkeypatch.setattr(studio_render, "render_draft", _fake_render_draft)
+    monkeypatch.setattr(zero_key_pipeline, "_render_local_cover", lambda *a, **k: None)
+
+
+def test_render_plan_passes_subtitle_style_and_reports_missing_detector(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOCLIP_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("AUTOCLIP_APP_DIR", str(tmp_path / "data"))
+    video = tmp_path / "live.mp4"
+    video.write_bytes(b"fake")
+    from backend.services.studio import framing, render as studio_render
+
+    monkeypatch.setattr(studio_render, "_probe", lambda _p: {"duration": 90.0, "width": 1920, "height": 1080, "fps": 30})
+    monkeypatch.setattr(framing, "is_installed", lambda: False)
+    prepared = zero_key_pipeline.prepare_media(str(video), transcribe=False)
+    captured = []
+    _stub_render(monkeypatch, captured)
+
+    rendered = zero_key_pipeline.render_from_plan(
+        prepared["project_id"],
+        {
+            "platforms": ["youtube_shorts"],
+            "subtitle_style": "mobile_safe",
+            "auto_frame": True,
+            "clips": [{"id": "c1", "title": "Se armó", "start": 10.0, "end": 40.0}],
+        },
+        export_kits=False,
+    )
+    assert captured[0].subtitle_style == "mobile_safe"
+    assert rendered["outputs"][0]["framing"] == "unavailable"
+    assert rendered["framing_notes"] == ["c1:unavailable"]
+
+
+def test_render_plan_applies_speaker_crop_track(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOCLIP_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("AUTOCLIP_APP_DIR", str(tmp_path / "data"))
+    video = tmp_path / "live.mp4"
+    video.write_bytes(b"fake")
+    from backend.services.studio import framing, render as studio_render
+
+    monkeypatch.setattr(studio_render, "_probe", lambda _p: {"duration": 90.0, "width": 1920, "height": 1080, "fps": 30})
+    monkeypatch.setattr(framing, "is_installed", lambda: True)
+    track = [{"start": 0.0, "crop_x": 0.2, "mode": "crop", "ease": 0}]
+    monkeypatch.setattr(
+        framing, "auto_frame",
+        lambda _v, draft, _w, _h: {"scenes": [{"id": s.id, "crop_x": 0.2, "crop_track": track, "faces": 3} for s in draft.scenes]},
+    )
+    prepared = zero_key_pipeline.prepare_media(str(video), transcribe=False)
+    captured = []
+    _stub_render(monkeypatch, captured)
+
+    rendered = zero_key_pipeline.render_from_plan(
+        prepared["project_id"],
+        {"auto_frame": True, "clips": [{"id": "c1", "title": "Cara", "start": 5.0, "end": 30.0}]},
+        export_kits=False,
+    )
+    assert rendered["outputs"][0]["framing"] == "speaker"
+    assert captured[0].scenes[0].crop_x == 0.2
+    assert captured[0].scenes[0].crop_track[0].crop_x == 0.2
+
+
+def test_render_plan_defaults_keep_previous_behaviour(tmp_path, monkeypatch):
+    plan = zero_key_pipeline.ExternalRenderPlan.model_validate({"clips": [{"title": "t", "start": 0, "end": 5}]})
+    assert plan.subtitle_style == "clean"
+    assert plan.auto_frame is False
+    with pytest.raises(ValueError):
+        zero_key_pipeline.ExternalRenderPlan.model_validate(
+            {"subtitle_style": "neon", "clips": [{"title": "t", "start": 0, "end": 5}]}
+        )
+
+
+def test_prepare_media_section_only_for_links(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOCLIP_DATA_DIR", str(tmp_path / "data"))
+    video = tmp_path / "local.mp4"
+    video.write_bytes(b"fake")
+    with pytest.raises(ValueError, match="section"):
+        zero_key_pipeline.prepare_media(str(video), transcribe=False, section=(0.0, 10.0))
+
+
+def test_download_section_uses_stream_copy_ranges_without_platform_subtitles(tmp_path, monkeypatch):
+    import yt_dlp
+    from backend.services.studio import jobs
+
+    monkeypatch.delattr(jobs, "_download_url", raising=False)
+    seen = {}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            seen.update(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, url, download):
+            (tmp_path / "input.mp4").write_bytes(b"cut")
+            return {"id": "x"}
+
+        def prepare_filename(self, info):
+            return str(tmp_path / "input.mp4")
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    video, srt = zero_key_pipeline._download_source_url(
+        "https://www.youtube.com/watch?v=abc", tmp_path, section=(60.0, 660.0)
+    )
+    assert video == tmp_path / "input.mp4"
+    assert srt is None
+    assert seen["writesubtitles"] is False
+    assert callable(seen["download_ranges"])
+    assert "force_keyframes_at_cuts" not in seen  # stream copy, master is not re-encoded
+    with pytest.raises(ValueError):
+        zero_key_pipeline._download_source_url("https://www.youtube.com/watch?v=abc", tmp_path, section=(10.0, 5.0))
+
+
+def test_mobile_safe_caption_clears_bottom_platform_ui():
+    from backend.services.publish_export import SUBTITLE_STYLES, portrait_subtitle_style
+    import re
+
+    style = portrait_subtitle_style(SUBTITLE_STYLES["mobile_safe"])
+    margin = float(re.search(r"MarginV=([0-9.]+)", style).group(1))
+    size = float(re.search(r"Fontsize=([0-9.]+)", style).group(1))
+    # libass lays SRT out on a 288 px virtual height: scale to a 1920 px portrait frame.
+    assert margin * 1920 / 288 >= 280
+    assert size * 1920 / 288 >= 70

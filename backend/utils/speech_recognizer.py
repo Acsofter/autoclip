@@ -139,10 +139,13 @@ def resolve_local_whisper_backend(device: Optional[str] = None) -> Tuple[str, st
     if device is None:
         device = os.getenv("AUTOCLIP_WHISPER_DEVICE", "cpu")
     device = (device or "cpu").strip().lower()
+    # AUTOCLIP_WHISPER_COMPUTE_TYPE picks the GPU type (e.g. int8_float16: large-v3 in float16
+    # overflows a 4 GB card and runs >3x slower). CPU always stays int8.
+    gpu_compute = os.getenv("AUTOCLIP_WHISPER_COMPUTE_TYPE", "").strip().lower()
     if device == "cuda":
-        return "cuda", "float16"
+        return "cuda", gpu_compute or "float16"
     if device == "auto":
-        return "auto", "default"
+        return "auto", gpu_compute or "default"
     return "cpu", "int8"
 
 
